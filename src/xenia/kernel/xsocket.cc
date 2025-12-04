@@ -18,6 +18,8 @@
 
 #include "xenia/kernel/XLiveAPI.h"
 
+DECLARE_bool(logging);
+
 using namespace std::chrono_literals;
 
 namespace xe {
@@ -72,19 +74,22 @@ X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
 }
 
 X_STATUS XSocket::Close() {
-  std::unique_lock lock(receive_mutex_);
-  if (active_overlapped_ && !(active_overlapped_->offset_high & 1)) {
-    active_overlapped_->offset_high |= 2;
-  }
-  lock.unlock();
+  // Cancel overlap tasks if running
+  if (receive_polling_task_.valid() || send_polling_task_.valid()) {
+    cancel_overlapped_ = true;
 
-  std::unique_lock socket_lock(receive_socket_mutex_);
-#if XE_PLATFORM_WIN32
+    // Wait for PollWSARecvFrom to return before closing
+    if (receive_polling_task_.valid()) {
+      std::unique_lock receive_lock(receive_socket_mutex_);
+    }
+
+    // Wait for PollWSAWSASend to return before closing
+    if (send_polling_task_.valid()) {
+      std::unique_lock send_lock(send_socket_mutex_);
+    }
+  }
+
   int ret = closesocket(native_handle_);
-#elif XE_PLATFORM_LINUX
-  int ret = close(native_handle_);
-#endif
-  socket_lock.unlock();
 
   if (ret != 0) {
     return X_STATUS_UNSUCCESSFUL;
@@ -173,7 +178,7 @@ int XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
 
   if (ret < 0) {
     // TODO: WSAGetLastError()
-    XELOGE("XSocket::SetOption: failed with error {:08X}", GetLastWSAError());
+    XELOGE("XSocket::SetOption: failed with error {:08X}", XWSAGetLastError());
     return -1;
   }
 
@@ -200,6 +205,7 @@ X_STATUS XSocket::IOControl(uint32_t cmd, uint32_t* arg_ptr) {
     // TODO: Get last error
     return X_STATUS_UNSUCCESSFUL;
   }
+
   return X_STATUS_SUCCESS;
 #elif XE_PLATFORM_LINUX
   int native_cmd = cmd;
@@ -329,140 +335,377 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags,
   return ret;
 }
 
-struct WSARecvFromData {
-  XWSABUF* buffers;
-  uint32_t num_buffers;
-  uint32_t flags;
-  XSOCKADDR_IN* from;
-  xe::be<uint32_t>* from_len;
-  XWSAOVERLAPPED* overlapped;
-};
+// If wait is true then block until data is available for writing
+int XSocket::WSAPollWrite(bool wait, X_WSA_ERROR* error) {
+  WSAPOLLFD fds = {};
+  fds.fd = native_handle_;
+  fds.events = POLLOUT;
+
+  int activity = 0;
+
+  do {
+    activity = WSAPoll(&fds, 1, wait ? 1000 : 0);
+
+    if (cancel_overlapped_) {
+      if (error) {
+        *error = X_WSA_ERROR::X_WSA_OPERATION_ABORTED;
+        activity = X_SOCKET_ERROR;
+      }
+    }
+
+    if (cvars::logging) {
+      if (wait) {
+        XELOGI("{} Blocking...", __func__);
+      }
+    }
+  } while (activity == 0 && wait);
+
+  return activity;
+}
+
+int XSocket::PollWSASendTo(bool wait, WSASendToData send_async_data) {
+  // critical section - lock until we return
+  std::unique_lock<std::mutex> lock;
+
+  if (wait) {
+    // Sync is already locked, therefore only lock for async
+    lock = std::unique_lock(send_socket_mutex_);
+
+    send_async_data.overlapped->internal =
+        static_cast<uint32_t>(X_WSA_ERROR::X_WSA_NO_ERROR);
+  }
+
+  // Unlock while WSAPoll is blocking
+  if (wait) {
+    lock.unlock();
+  }
+
+  X_WSA_ERROR poll_write_error = X_WSA_ERROR::X_WSA_NO_ERROR;
+
+  int result = WSAPollWrite(wait, &poll_write_error);
+
+  // Lock again after WSAPoll returned
+  if (wait) {
+    lock.lock();
+  }
+
+  if (result == X_SOCKET_ERROR) {
+    // Checking for available data for reading failed.
+    uint32_t error = 0;
+
+    if (poll_write_error != X_WSA_ERROR::X_WSA_NO_ERROR) {
+      error = static_cast<uint32_t>(poll_write_error);
+    } else {
+      error = XWSAGetLastError();
+    }
+
+    send_async_data.overlapped->internal = error;
+
+    XELOGE("WSAPollWrite failed with error {}", error);
+
+    std::unique_lock lock(send_completion_mutex_);
+    send_cv_.notify_all();
+    return X_SOCKET_ERROR;
+  } else if (result == 0) {
+    // There's no available data for reading therefore would block.
+    send_async_data.overlapped->internal =
+        static_cast<uint32_t>(X_WSA_ERROR::X_WSAEWOULDBLOCK);
+
+    std::unique_lock lock(send_completion_mutex_);
+    send_cv_.notify_all();
+    return X_SOCKET_ERROR;
+  }
+
+  std::unique_ptr<WSABUF[]> buffers(new WSABUF[send_async_data.num_buffers]());
+
+  for (uint32_t i = 0; i < send_async_data.num_buffers; i++) {
+    buffers[i].len = send_async_data.buffers[i].len;
+    buffers[i].buf = kernel_state()->memory()->TranslateVirtual<CHAR*>(
+        send_async_data.buffers[i].buf_ptr);
+  }
+
+  const sockaddr saddr = send_async_data.to->to_host();
+
+  DWORD bytes_sent = 0;
+  DWORD flags = 0;
+
+  result = ::WSASendTo(native_handle_, buffers.get(),
+                       send_async_data.num_buffers, &bytes_sent, 0, &saddr,
+                       send_async_data.to_len, nullptr, nullptr);
+
+  if (result == X_SOCKET_ERROR) {
+    if (XWSAGetLastError() !=
+        static_cast<uint32_t>(X_WSA_ERROR::X_WSAEWOULDBLOCK)) {
+      XELOGI("WSASendTo failed with error {}", XWSAGetLastError());
+    }
+
+    send_async_data.overlapped->internal = XWSAGetLastError();
+  } else if (result == 0) {
+    send_async_data.overlapped->internal =
+        static_cast<uint32_t>(X_WSA_ERROR::X_WSA_NO_ERROR);
+    send_async_data.overlapped->internal_high = bytes_sent;
+
+    *send_async_data.num_bytes_sent = bytes_sent;
+  }
+
+  if (wait) {
+    if (send_async_data.overlapped->event_handle) {
+      xboxkrnl::xeNtSetEvent(send_async_data.overlapped->event_handle, nullptr);
+    }
+  }
+
+  send_cv_.notify_all();
+
+  return result;
+}
+
+uint32_t WSASendTo_bytes_sent = 0;
+
+int XSocket::WSASendTo(XWSABUF* buffers, uint32_t num_buffers,
+                       xe::be<uint32_t>* num_bytes_sent_ptr, uint32_t flags,
+                       XSOCKADDR_IN* to_ptr, uint32_t to_len,
+                       XWSAOVERLAPPED* overlapped_ptr) {
+  if (!buffers || !num_buffers || !num_bytes_sent_ptr || flags ||
+      to_ptr && (to_len < sizeof(XSOCKADDR_IN) ||
+                 to_ptr->address_family != X_AF_INET)) {
+    XWSASetLastError(X_WSA_ERROR::X_WSA_INVALID_PARAMETER);
+    return X_SOCKET_ERROR;
+  }
+
+  WSASendToData send_async_data = {};
+
+  // These may have been on the stack - copy them.
+  send_async_data.buffers = std::make_shared<XWSABUF[]>(num_buffers);
+  std::memcpy(send_async_data.buffers.get(), buffers,
+              num_buffers * sizeof(XWSABUF));
+
+  send_async_data.num_buffers = num_buffers;
+  send_async_data.num_bytes_sent = &WSASendTo_bytes_sent;
+  send_async_data.to = to_ptr;
+  send_async_data.to_len = to_len;
+
+  if (!overlapped_ptr) {
+    XELOGD("{}:: without overlapped_ptr!", __func__);
+  }
+
+  // Wait for PollWSASendTo to finish writing to overlapped_ptr
+  std::unique_lock socket_lock = std::unique_lock(send_socket_mutex_);
+
+  XWSAOVERLAPPED tmp_overlapped = {};
+  send_async_data.overlapped =
+      overlapped_ptr ? overlapped_ptr : &tmp_overlapped;
+
+  if (overlapped_ptr) {
+    pending_overlapped_io_[send_async_data.overlapped] = true;
+  }
+
+  // Check for immediate completion, otherwise perform overlapped completion
+  uint32_t result = PollWSASendTo(false, send_async_data);
+
+  if (result == 0) {
+    if (cvars::logging) {
+      XELOGI("{} completed immediately", __func__);
+    }
+
+    if (num_bytes_sent_ptr) {
+      *num_bytes_sent_ptr = *send_async_data.num_bytes_sent;
+    }
+
+    return result;
+  }
+
+  X_WSA_ERROR wsa_error =
+      (X_WSA_ERROR)send_async_data.overlapped->internal.get();
+
+  if (!overlapped_ptr && wsa_error == X_WSA_ERROR::X_WSAEWOULDBLOCK) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEWOULDBLOCK);
+    return result;
+  }
+
+  XWSASetLastError(wsa_error);
+
+  if (overlapped_ptr && wsa_error == X_WSA_ERROR::X_WSAEWOULDBLOCK) {
+    if (!send_polling_task_.valid()) {
+      if (overlapped_ptr->event_handle) {
+        xboxkrnl::xeNtClearEvent(overlapped_ptr->event_handle);
+      }
+
+      send_polling_task_ =
+          std::async(std::launch::async, &XSocket::PollWSASendTo, this, true,
+                     send_async_data);
+    } else {
+      std::future_status status = send_polling_task_.wait_for(0ms);
+
+      if (status == std::future_status::ready) {
+        uint32_t result = send_polling_task_.get();
+
+        if (result == X_SOCKET_ERROR &&
+            wsa_error != X_WSA_ERROR::X_WSAEWOULDBLOCK) {
+          XELOGI("{} Async:: failed with error code {}", __func__,
+                 static_cast<uint32_t>(wsa_error));
+        }
+      }
+    }
+
+    XWSASetLastError(X_WSA_ERROR::X_WSA_IO_PENDING);
+  } else {
+    // An error occurred that's not X_WSAEWOULDBLOCK
+    XELOGI("{}:: failed with error code {}", __func__,
+           static_cast<uint32_t>(wsa_error));
+
+    // Check WSA error is not corrupted!
+    if (wsa_error != (X_WSA_ERROR)send_async_data.overlapped->internal.get()) {
+      XELOGI("{}:: Overlapped Corruption!!", __func__);
+    }
+
+    if (wsa_error == X_WSA_ERROR::X_WSA_OPERATION_ABORTED) {
+      XELOGD("{}:: Operation Aborted!", __func__);
+      XWSASetLastError(X_WSA_ERROR::X_WSA_OPERATION_ABORTED);
+    }
+  }
+
+  return result;
+}
+
+// If wait is true then block until data is available for reading
+int XSocket::WSAPollRead(bool wait, X_WSA_ERROR* error) {
+  WSAPOLLFD fds = {};
+  fds.fd = native_handle_;
+  fds.events = POLLIN;
+
+  int activity = 0;
+
+  do {
+    activity = WSAPoll(&fds, 1, wait ? 1000 : 0);
+
+    if (cancel_overlapped_) {
+      if (error) {
+        *error = X_WSA_ERROR::X_WSA_OPERATION_ABORTED;
+        activity = X_SOCKET_ERROR;
+      }
+    }
+
+    if (cvars::logging) {
+      if (wait) {
+        XELOGI("{} Blocking...", __func__);
+      }
+    }
+  } while (activity == 0 && wait);
+
+  return activity;
+}
 
 int XSocket::PollWSARecvFrom(bool wait, WSARecvFromData receive_async_data) {
-  receive_async_data.overlapped->internal_high = 0;
+  // critical section - lock until we return
+  std::unique_lock<std::mutex> lock;
 
-  struct pollfd fds[1];
-  fds->fd = native_handle_;
-  fds->events = POLLIN;
+  if (wait) {
+    // Sync is already locked, therefore only lock for async
+    lock = std::unique_lock(receive_socket_mutex_);
+
+    receive_async_data.overlapped->internal =
+        static_cast<uint32_t>(X_WSA_ERROR::X_WSA_NO_ERROR);
+  }
+
+  // Unlock while WSAPoll is blocking
+  if (wait) {
+    lock.unlock();
+  }
+
+  X_WSA_ERROR poll_read_error = X_WSA_ERROR::X_WSA_NO_ERROR;
+
+  int result = WSAPollRead(wait, &poll_read_error);
+
+  // Lock again after WSAPoll returned
+  if (wait) {
+    lock.lock();
+  }
+
+  if (result == X_SOCKET_ERROR) {
+    // Checking for available data for reading failed.
+    uint32_t error = 0;
+
+    if (poll_read_error != X_WSA_ERROR::X_WSA_NO_ERROR) {
+      error = static_cast<uint32_t>(poll_read_error);
+    } else {
+      error = XWSAGetLastError();
+    }
+
+    receive_async_data.overlapped->internal = error;
+
+    XELOGE("WSAPollRead failed with error {}", error);
+
+    std::unique_lock lock(receive_completion_mutex_);
+    receive_cv_.notify_all();
+    return X_SOCKET_ERROR;
+  } else if (result == 0) {
+    // There's no available data for reading therefore would block.
+    receive_async_data.overlapped->internal =
+        static_cast<uint32_t>(X_WSA_ERROR::X_WSAEWOULDBLOCK);
+
+    std::unique_lock lock(receive_completion_mutex_);
+    receive_cv_.notify_all();
+    return X_SOCKET_ERROR;
+  }
+
+  WSABUF recv_buffer = {};
+
+  recv_buffer.buf = kernel_state()->memory()->TranslateVirtual<CHAR*>(
+      receive_async_data.buffers->buf_ptr);
+  recv_buffer.len = receive_async_data.buffers->len;
+
+  sockaddr* saddr = nullptr;
+
+  if (receive_async_data.from) {
+    saddr = new sockaddr();
+  }
 
   DWORD bytes_received = 0;
-  DWORD flags = receive_async_data.flags;
-  auto buffers = new WSABUF[receive_async_data.num_buffers];
+  DWORD flags = 0;
 
-  int ret;
-  do {
-#ifdef XE_PLATFORM_WIN32
-    ret = WSAPoll(fds, 1, wait ? 1000 : 0);
-#else
-    ret = poll(fds, 1, wait ? 1000 : 0);
-#endif
+  result =
+      ::WSARecvFrom(native_handle_, &recv_buffer,
+                    receive_async_data.num_buffers, &bytes_received, &flags,
+                    saddr, &receive_async_data.from_len, nullptr, nullptr);
 
-    if (receive_async_data.overlapped->offset_high & 2) {
-      receive_async_data.overlapped->internal_high =
-          (uint32_t)X_WSAError::X_WSA_OPERATION_ABORTED;
-      ret = -1;
-      goto threadexit;
-    }
-  } while (ret == 0 && wait);
-
-  if (ret < 0) {
-    receive_async_data.overlapped->internal_high = WSAGetLastError();
-    XELOGE("XSocket receive thread failed polling with error {}",
-           static_cast<uint32_t>(receive_async_data.overlapped->internal_high));
-    goto threadexit;
-  } else if (ret == 0) {
-    receive_async_data.overlapped->internal_high =
-        (uint32_t)X_WSAError::X_WSAEWOULDBLOCK;
-    ret = -1;
-    goto threadexit;
+  if (saddr) {
+    receive_async_data.from->to_guest(saddr);
+    delete saddr;
   }
 
-#ifdef XE_PLATFORM_WIN32
-  for (auto i = 0u; i < receive_async_data.num_buffers; i++) {
-    buffers[i].len = receive_async_data.buffers[i].len;
-    buffers[i].buf =
-        reinterpret_cast<CHAR*>(kernel_state()->memory()->TranslateVirtual(
-            receive_async_data.buffers[i].buf_ptr));
-  }
-
-  {
-    std::unique_lock socket_lock(receive_socket_mutex_);
-
-    sockaddr* sa = nullptr;
-    if (receive_async_data.from) {
-      sockaddr addr = receive_async_data.from->to_host();
-      sa = const_cast<sockaddr*>(&addr);
+  if (result == X_SOCKET_ERROR) {
+    if (XWSAGetLastError() !=
+        static_cast<uint32_t>(X_WSA_ERROR::X_WSAEWOULDBLOCK)) {
+      XELOGI("WSARecvFrom failed with error {}", XWSAGetLastError());
     }
 
-    ret = ::WSARecvFrom(native_handle_, buffers, receive_async_data.num_buffers,
-                        &bytes_received, &flags, sa,
-                        (LPINT)receive_async_data.from_len, nullptr, nullptr);
-    if (ret < 0) {
-      receive_async_data.overlapped->internal_high = GetLastWSAError();
-    } else {
-      receive_async_data.overlapped->internal = bytes_received;
-    }
-    receive_async_data.from->to_guest(sa);
-    socket_lock.unlock();
+    receive_async_data.overlapped->internal = XWSAGetLastError();
+  } else if (result == 0) {
+    receive_async_data.overlapped->internal =
+        static_cast<uint32_t>(X_WSA_ERROR::X_WSA_NO_ERROR);
+    receive_async_data.overlapped->internal_high = bytes_received;
+
+    *receive_async_data.num_bytes_recv = bytes_received;
   }
+
+  *receive_async_data.flags = flags;
 
   receive_async_data.overlapped->offset = flags;
-#else
-  auto buffers = new iovec[receive_async_data.num_buffers];
-  for (auto i = 0u; i < receive_async_data.num_buffers; i++) {
-    buffers[i].iov_len = receive_async_data.buffers[i].len;
-    buffers[i].iov_base = kernel_state()->memory()->TranslateVirtual(
-        receive_async_data.buffers[i].buf_ptr);
-  }
 
-  msghdr msg;
-  std::memset(&msg, 0, sizeof(msg));
-  msg.msg_name = &n_from;
-  msg.msg_namelen = n_from_len;
-  msg.msg_iov = buffers;
-  msg.msg_iovlen = receive_async_data.num_buffers;
-
-  {
-    std::unique_lock socket_lock(receive_socket_mutex_);
-    ret = recvmsg(native_handle_, &msg, receive_async_data.flags);
-    if (ret < 0) {
-      receive_async_data.overlapped->internal_high = GetLastWSAError();
-    } else {
-      receive_async_data.overlapped->internal = ret;
-    }
-    socket_lock.unlock();
-  }
-
-  flags = 0;
-  if (msg.msg_flags & MSG_TRUNC) flags |= MSG_PARTIAL;
-  if (msg.msg_flags & MSG_OOB) flags |= MSG_OOB;
-  receive_async_data.overlapped->offset = flags;
-
-  if (ret >= 0) {
-    SetLastWSAError((X_WSAError)0);
-    ret = 0;
-  }
-#endif
-  delete[] buffers;
-
-threadexit:
-  std::unique_lock lock(receive_mutex_);
   if (wait) {
-    delete[] receive_async_data.buffers;
-  }
-
-  receive_async_data.overlapped->offset_high |= 1;
-
-  if (wait && receive_async_data.overlapped->event_handle) {
-    xboxkrnl::xeNtSetEvent(receive_async_data.overlapped->event_handle,
-                           nullptr);
+    if (receive_async_data.overlapped->event_handle) {
+      xboxkrnl::xeNtSetEvent(receive_async_data.overlapped->event_handle,
+                             nullptr);
+    }
   }
 
   receive_cv_.notify_all();
-  lock.unlock();
 
-  return ret;
+  return result;
 }
+
+uint32_t WSARecvFrom_flags = 0;
+uint32_t WSARecvFrom_bytes_recv = 0;
 
 int XSocket::WSARecvFrom(XWSABUF* buffers, uint32_t num_buffers,
                          xe::be<uint32_t>* num_bytes_recv_ptr,
@@ -470,104 +713,232 @@ int XSocket::WSARecvFrom(XWSABUF* buffers, uint32_t num_buffers,
                          xe::be<uint32_t>* fromlen_ptr,
                          XWSAOVERLAPPED* overlapped_ptr) {
   if (!buffers || !flags_ptr || (from_ptr && !fromlen_ptr)) {
-    SetLastWSAError(X_WSAError::X_WSA_INVALID_PARAMETER);
-    return -1;
+    XWSASetLastError(X_WSA_ERROR::X_WSA_INVALID_PARAMETER);
+    return X_SOCKET_ERROR;
   }
 
   // On win32 we could pipe all this directly to WSARecvFrom.
   // We would however need find a way to call the completion callback without
   // relying on the caller to set the "alertable" flag to true when waiting. We
   // also need to do our own async handling anyway for Linux so we might as well
-  // make the code paths the same to improve symmetry in behaviour.
+  // make the code paths the same to improve symmetry in behavior.
 
-  WSARecvFromData receive_async_data;
-  receive_async_data.buffers = buffers;
+  WSARecvFromData receive_async_data = {};
+
+  // These may have been on the stack - copy them.
+  receive_async_data.buffers = std::make_shared<XWSABUF>();
+  std::memcpy(receive_async_data.buffers.get(), buffers, sizeof(XWSABUF));
+
   receive_async_data.num_buffers = num_buffers;
-  receive_async_data.flags = *flags_ptr;
+  receive_async_data.flags = &WSARecvFrom_flags;
+  receive_async_data.num_bytes_recv = &WSARecvFrom_bytes_recv;
   receive_async_data.from = from_ptr;
-  receive_async_data.from_len = fromlen_ptr;
+  receive_async_data.from_len = *fromlen_ptr;
 
-  XWSAOVERLAPPED tmp_overlapped;
-  std::memset(&tmp_overlapped, 0, sizeof(tmp_overlapped));
+  if (!overlapped_ptr) {
+    XELOGD("{}:: without overlapped_ptr!", __func__);
+  }
+
+  // Wait for PollWSARecvFrom to finish writing to overlapped_ptr
+  std::unique_lock socket_lock = std::unique_lock(receive_socket_mutex_);
+
+  XWSAOVERLAPPED tmp_overlapped = {};
   receive_async_data.overlapped =
       overlapped_ptr ? overlapped_ptr : &tmp_overlapped;
 
-  int ret = PollWSARecvFrom(false, receive_async_data);
-
-  if (ret < 0) {
-    auto wsa_error = receive_async_data.overlapped->internal_high.get();
-    SetLastWSAError((X_WSAError)wsa_error);
-
-    if (overlapped_ptr && wsa_error == (uint32_t)X_WSAError::X_WSAEWOULDBLOCK) {
-      receive_mutex_.lock();
-
-      if (!active_overlapped_ || active_overlapped_->offset_high & 1) {
-        // These may have been on the stack - copy them.
-        receive_async_data.buffers = new XWSABUF[num_buffers];
-        std::memcpy(receive_async_data.buffers, buffers,
-                    num_buffers * sizeof(XWSABUF));
-
-        overlapped_ptr->offset_high = 0;
-        if (overlapped_ptr->event_handle) {
-          xboxkrnl::xeNtClearEvent(overlapped_ptr->event_handle);
-        }
-        active_overlapped_ = overlapped_ptr;
-
-        if (!polling_task_.valid()) {
-          polling_task_ =
-              std::async(std::launch::async, &XSocket::PollWSARecvFrom, this,
-                         true, receive_async_data);
-        } else {
-          auto status = polling_task_.wait_for(0ms);
-          if (status == std::future_status::ready) {
-            auto result = polling_task_.get();
-          }
-        }
-        SetLastWSAError(X_WSAError::X_WSA_IO_PENDING);
-      }
-
-      receive_mutex_.unlock();
-    }
-  } else {
-    if (num_bytes_recv_ptr) {
-      *num_bytes_recv_ptr = receive_async_data.overlapped->internal;
-    }
-    *flags_ptr = receive_async_data.overlapped->offset;
+  if (overlapped_ptr) {
+    pending_overlapped_io_[receive_async_data.overlapped] = false;
   }
 
-  return ret;
+  // Check for immediate completion, otherwise perform overlapped completion
+  uint32_t result = PollWSARecvFrom(false, receive_async_data);
+
+  if (result == 0) {
+    if (cvars::logging) {
+      XELOGI("{} completed immediately", __func__);
+    }
+
+    if (num_bytes_recv_ptr) {
+      *num_bytes_recv_ptr = *receive_async_data.num_bytes_recv;
+    }
+
+    *flags_ptr = *receive_async_data.flags;
+
+    return result;
+  }
+
+  X_WSA_ERROR wsa_error =
+      (X_WSA_ERROR)receive_async_data.overlapped->internal.get();
+
+  if (!overlapped_ptr && wsa_error == X_WSA_ERROR::X_WSAEWOULDBLOCK) {
+    XWSASetLastError(X_WSA_ERROR::X_WSAEWOULDBLOCK);
+    return result;
+  }
+
+  XWSASetLastError(wsa_error);
+
+  if (overlapped_ptr && wsa_error == X_WSA_ERROR::X_WSAEWOULDBLOCK) {
+    if (!receive_polling_task_.valid()) {
+      if (overlapped_ptr->event_handle) {
+        xboxkrnl::xeNtClearEvent(overlapped_ptr->event_handle);
+      }
+
+      receive_polling_task_ =
+          std::async(std::launch::async, &XSocket::PollWSARecvFrom, this, true,
+                     receive_async_data);
+    } else {
+      std::future_status status = receive_polling_task_.wait_for(0ms);
+
+      if (status == std::future_status::ready) {
+        uint32_t result = receive_polling_task_.get();
+
+        if (result == X_SOCKET_ERROR &&
+            wsa_error != X_WSA_ERROR::X_WSAEWOULDBLOCK) {
+          XELOGI("{} Async:: failed with error code {}", __func__,
+                 static_cast<uint32_t>(wsa_error));
+        }
+      }
+    }
+
+    XWSASetLastError(X_WSA_ERROR::X_WSA_IO_PENDING);
+  } else {
+    // An error occurred that's not X_WSAEWOULDBLOCK
+    XELOGI("{}:: failed with error code {}", __func__,
+           static_cast<uint32_t>(wsa_error));
+
+    // Check WSA error is not corrupted!
+    if (wsa_error !=
+        (X_WSA_ERROR)receive_async_data.overlapped->internal.get()) {
+      XELOGI("{}:: Overlapped Corruption!!", __func__);
+    }
+
+    if (wsa_error == X_WSA_ERROR::X_WSA_OPERATION_ABORTED) {
+      XELOGD("{}:: Operation Aborted!", __func__);
+      XWSASetLastError(X_WSA_ERROR::X_WSA_OPERATION_ABORTED);
+    }
+  }
+
+  return result;
 }
 
 bool XSocket::WSAGetOverlappedResult(XWSAOVERLAPPED* overlapped_ptr,
                                      xe::be<uint32_t>* bytes_transferred,
                                      bool wait, xe::be<uint32_t>* flags_ptr) {
   if (!overlapped_ptr || !bytes_transferred || !flags_ptr) {
-    SetLastWSAError(X_WSAError::X_WSA_INVALID_PARAMETER);
+    XWSASetLastError(X_WSA_ERROR::X_WSA_INVALID_PARAMETER);
     return false;
   }
 
-  std::unique_lock lock(receive_mutex_);
-  if (!(overlapped_ptr->offset_high & 1)) {
-    if (wait) {
-      receive_cv_.wait(lock);
+  // Win32 returns true in such case so we can assume and copy this behavior.
+  // 4D530808 does this.
+  if (!pending_overlapped_io_.contains(overlapped_ptr)) {
+    XELOGI("Overlap not in operation!");
+
+    *bytes_transferred = 0;
+    *flags_ptr = 0;
+
+    return true;
+  }
+
+  bool io_type = pending_overlapped_io_[overlapped_ptr];
+
+  if (wait) {
+    if (io_type) {
+      std::unique_lock lock(send_completion_mutex_);
+
+      XELOGI("{}:: WSASendTo blocking until completion!", __func__);
+      send_cv_.wait(lock);
     } else {
-      SetLastWSAError(X_WSAError::X_WSA_IO_INCOMPLETE);
-      return false;
+      std::unique_lock lock(receive_completion_mutex_);
+
+      XELOGI("{}:: WSARecvFrom Blocking until completion!", __func__);
+      receive_cv_.wait(lock);
     }
   }
 
-  if (overlapped_ptr->internal_high != 0) {
-    SetLastWSAError((X_WSAError)overlapped_ptr->internal_high.get());
-    active_overlapped_ = nullptr;
+  X_WSA_ERROR wsa_error = (X_WSA_ERROR)overlapped_ptr->internal.get();
+
+  switch (wsa_error) {
+    case X_WSA_ERROR::X_WSA_OPERATION_ABORTED: {
+      XELOGD("{}:: Operation Aborted!", __func__);
+      XWSASetLastError(X_WSA_ERROR::X_WSA_OPERATION_ABORTED);
+      return false;
+    } break;
+    case X_WSA_ERROR::X_WSAECANCELLED: {
+      XELOGD("{}:: Operation Cancelled!", __func__);
+      XWSASetLastError(X_WSA_ERROR::X_WSAECANCELLED);
+      return false;
+    } break;
+    case X_WSA_ERROR::X_WSAEWOULDBLOCK: {
+      XWSASetLastError(X_WSA_ERROR::X_WSA_IO_INCOMPLETE);
+      return false;
+    } break;
+    default:
+      break;
+  }
+
+  if (cvars::logging) {
+    if (io_type) {
+      XELOGI("{}:: WSASendTo bytes sent {} with status {}!", __func__,
+             overlapped_ptr->internal_high.get(),
+             overlapped_ptr->internal.get());
+    } else {
+      XELOGI("{}:: WSARecvFrom bytes received {} with status {}!", __func__,
+             overlapped_ptr->internal_high.get(),
+             overlapped_ptr->internal.get());
+    }
+  }
+
+  if (static_cast<uint32_t>(wsa_error) == 0) {
+    if (overlapped_ptr->internal_high == 0) {
+      XELOGI("{}:: 0 bytes sent!", __func__);
+      XWSASetLastError(X_WSA_ERROR::X_WSA_IO_INCOMPLETE);
+      return false;
+    }
+
+    *bytes_transferred = overlapped_ptr->internal_high;
+    *flags_ptr = overlapped_ptr->offset;
+  } else {
+    XELOGI("{}:: failed with error code {}", __func__,
+           overlapped_ptr->internal.get());
+
+    // What error should be set here?
+    XWSASetLastError(X_WSA_ERROR::X_WSA_IO_INCOMPLETE);
     return false;
   }
 
-  *bytes_transferred = overlapped_ptr->internal;
-  *flags_ptr = overlapped_ptr->offset;
-
-  active_overlapped_ = nullptr;
-
   return true;
+}
+
+int XSocket::WSACancelOverlappedIO() {
+  if (receive_polling_task_.valid() || send_polling_task_.valid()) {
+    cancel_overlapped_ = true;
+
+    // Wait for PollWSARecvFrom to cancel
+    if (receive_polling_task_.valid()) {
+      std::unique_lock receive_lock(receive_socket_mutex_);
+    }
+
+    // Wait for PollWSAWSASend to cancel
+    if (send_polling_task_.valid()) {
+      std::unique_lock send_lock(send_socket_mutex_);
+    }
+  }
+
+  for (auto& [overlapped_ptr, type] : pending_overlapped_io_) {
+    if (overlapped_ptr->event_handle) {
+      xboxkrnl::xeNtSetEvent(overlapped_ptr->event_handle, nullptr);
+    }
+
+    overlapped_ptr->internal =
+        static_cast<uint32_t>(X_WSA_ERROR::X_WSAECANCELLED);
+  }
+
+  pending_overlapped_io_.clear();
+
+  XWSASetLastError(X_WSA_ERROR::X_WSAECANCELLED);
+
+  return 0;
 }
 
 int XSocket::Send(const uint8_t* buf, uint32_t buf_len, uint32_t flags) {
@@ -634,16 +1005,69 @@ X_STATUS XSocket::GetSockName(XSOCKADDR_IN* buf, int* buf_len) {
   return X_STATUS_SUCCESS;
 }
 
-uint32_t XSocket::GetLastWSAError() const {
-  // Todo(Gliniak): Provide error mapping table
+bool XSocket::XWSAIsKnownError(X_WSA_ERROR wsa_error) {
   // Xbox error codes might not match with what we receive from OS
+  switch (wsa_error) {
+    case X_WSA_ERROR::X_WSA_NO_ERROR:
+    case X_WSA_ERROR::X_WSA_INVALID_PARAMETER:
+    case X_WSA_ERROR::X_WSA_OPERATION_ABORTED:
+    case X_WSA_ERROR::X_WSA_IO_INCOMPLETE:
+    case X_WSA_ERROR::X_WSA_IO_PENDING:
+    case X_WSA_ERROR::X_WSAEACCES:
+    case X_WSA_ERROR::X_WSAEFAULT:
+    case X_WSA_ERROR::X_WSAEINVAL:
+    case X_WSA_ERROR::X_WSAEWOULDBLOCK:
+    case X_WSA_ERROR::X_WSAEINPROGRESS:
+    case X_WSA_ERROR::X_WSAEALREADY:
+    case X_WSA_ERROR::X_WSAENOTSOCK:
+    case X_WSA_ERROR::X_WSAEMSGSIZE:
+    case X_WSA_ERROR::X_WSAENOPROTOOPT:
+    case X_WSA_ERROR::X_WSAEPROTONOSUPPORT:
+    case X_WSA_ERROR::X_WSAESOCKTNOSUPPORT:
+    case X_WSA_ERROR::X_WSAEAFNOSUPPORT:
+    case X_WSA_ERROR::X_WSAEADDRINUSE:
+    case X_WSA_ERROR::X_WSAEADDRNOTAVAIL:
+    case X_WSA_ERROR::X_WSAENETDOWN:
+    case X_WSA_ERROR::X_WSAECONNRESET:
+    case X_WSA_ERROR::X_WSAENOBUFS:
+    case X_WSA_ERROR::X_WSAEISCONN:
+    case X_WSA_ERROR::X_WSAENOTCONN:
+    case X_WSA_ERROR::X_WSAESHUTDOWN:
+    case X_WSA_ERROR::X_WSAETIMEDOUT:
+    case X_WSA_ERROR::X_WSAECONNREFUSED:
+    case X_WSA_ERROR::X_WSAEHOSTUNREACH:
+    case X_WSA_ERROR::X_WSASYSNOTREADY:
+    case X_WSA_ERROR::X_WSAVERNOTSUPPORTED:
+    case X_WSA_ERROR::X_WSANOTINITIALISED:
+    case X_WSA_ERROR::X_WSAECANCELLED:
+    case X_WSA_ERROR::X_WSASYSCALLFAILURE:
+    case X_WSA_ERROR::X_WSAHOST_NOT_FOUND:
+    case X_WSA_ERROR::X_WSATRY_AGAIN:
+    case X_WSA_ERROR::X_WSANO_DATA:
+      return true;
+      break;
+    default:
+      XELOGE("Unsupported X_WSA_ERROR: {}", static_cast<uint32_t>(wsa_error));
+      break;
+  }
+
+  return false;
+}
+
+uint32_t XSocket::XWSAGetLastError() {
 #ifdef XE_PLATFORM_WIN32
-  return WSAGetLastError();
+  const uint32_t last_error = WSAGetLastError();
+
+  bool known = XWSAIsKnownError(static_cast<X_WSA_ERROR>(last_error));
+
+  return last_error;
 #endif
   return errno;
 }
 
-void XSocket::SetLastWSAError(X_WSAError error) const {
+void XSocket::XWSASetLastError(X_WSA_ERROR error) const {
+  bool known = XWSAIsKnownError(error);
+
 #ifdef XE_PLATFORM_WIN32
   WSASetLastError((int)error);
 #endif
